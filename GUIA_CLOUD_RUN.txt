@@ -1,0 +1,107 @@
+TURBO GCP PROXY - TU DOMINIO run.app PARA TU SERVIDOR
+=====================================================
+
+QUE HACE
+--------
+Google te da un dominio tipo  tunombre-123456.us-south1.run.app
+La app se conecta a ese dominio por websocket (puerto 443, TLS de Google)
+y el contenedor pasa la conexion tal cual a tu servidor (OVH o CloudCone).
+Es el mismo truco del "gcp_host" que viste: el payload llama al run.app
+y la conexion verdadera termina en tu servidor.
+
+Rutas que entiende:
+  /ssh         -> puerto websocket SSH de tu servidor
+  /vless       -> inbound VLESS websocket
+  /vmess       -> inbound VMess websocket
+  /trojan-ws   -> inbound Trojan websocket
+  /ss-ws       -> inbound Shadowsocks websocket
+  cualquier otra ruta (ej. /sv001) -> tambien va al puerto SSH,
+  asi tu payload GET /[path] funciona con el codigo que pongas.
+
+ANTES DE EMPEZAR (en tu servidor)
+---------------------------------
+1. En XRAYPRO activa el protocolo WebSocket en un puerto libre,
+   por ejemplo 8880 (Protocolos > 15) WebSocket). Ese sera BACKEND_PORT.
+2. Si vas a usar VLESS/VMess por GCP, crea el inbound en el panel o
+   script con transporte WS y anota su puerto y su path (/vless, /vmess).
+3. Abre esos puertos en el firewall del servidor si hace falta:
+     ufw allow 8880/tcp
+
+DESPLEGAR EN CLOUD RUN (camino GitHub, el tuyo)
+-----------------------------------------------
+1. Sube esta carpeta a un repositorio tuyo de GitHub. OJO: los
+   archivos van en la RAIZ del repo (Dockerfile, main.go, go.mod,
+   cloudbuild.yaml, README.md), no dentro de otra carpeta.
+2. Entra a console.cloud.google.com y elige tu proyecto (uno de los
+   que ya tienes sirve, no necesitas crear otro).
+3. Menu ☰ > Cloud Run > Crear servicio > "Conectar repositorio"
+   (Implementacion continua / Continuous deployment).
+4. Conecta tu cuenta de GitHub si te lo pide, elige el repositorio
+   y la rama main.
+5. Tipo de compilacion: Dockerfile (Cloud Run lo detecta solo en la
+   raiz). Si te da a elegir archivo de configuracion, tambien sirve
+   cloudbuild.yaml, viene incluido.
+6. Nombre del servicio: el que quieras (ese sera el inicio de tu
+   dominio, ej. turbo-gcp). Region: us-south1 (la que ya usas).
+7. Autenticacion: "Permitir invocaciones no autenticadas".
+   (Sin esto la app no puede conectar. Tu servidor sigue pidiendo
+   usuario y contrasena, asi que no queda abierto.)
+8. En "Variables de entorno" agrega:
+     TARGET_HOST   = la IP de tu servidor (OVH o CloudCone)
+     BACKEND_PORT  = 8880   (el puerto websocket de tu servidor)
+   Opcionales, solo si cada protocolo va a un puerto distinto:
+     SSH_PORT, VLESS_PORT, VMESS_PORT, TROJAN_PORT, SS_PORT
+   Opcional recomendado:
+     PATH_PREFIX   = /turbo123   (un prefijo secreto tuyo; las rutas
+                     quedan /turbo123/ssh, /turbo123/vless, etc. y
+                     quien no lo sepa no puede usar tu dominio)
+9. Topes para cuidar tu tarjeta (en la misma pantalla):
+     Instancias minimas: 0    (apagado cuando nadie lo usa)
+     Instancias maximas: 1    (nunca escala y cobra de mas)
+     CPU: 1   Memoria: 512 MiB
+     Tiempo de espera de la solicitud: 3600 segundos (el maximo,
+       para que el websocket no se corte a los pocos minutos)
+10. Crear / Implementar. Cloud Build construye la imagen desde tu
+    GitHub y al terminar Google te da tu URL:
+     https://turbo-gcp-123456789.us-south1.run.app
+   Ese es tu gcp_host. Abrela en el navegador: debe decir
+   "TURBO GCP Proxy activo".
+   Cada vez que subas un cambio a GitHub (push a main), Cloud Run
+   vuelve a desplegar solo.
+
+PROTEGER TU TARJETA
+-------------------
+- Facturacion > Presupuestos y alertas > crea uno de 5 USD con
+  aviso por correo. Si algo se dispara, te enteras el mismo dia.
+- Con min 0 y max 1, el uso normal de prueba entra en el nivel
+  gratuito de Cloud Run; el riesgo real es dejar instancias
+  minimas en 1 o mas, no lo hagas.
+- Si dejas de usarlo: Cloud Run > tu servicio > Eliminar.
+  El dominio muere con el servicio, sin cargos despues.
+
+COMO SE USA EN TU GEN / APP
+---------------------------
+Servidor SSH websocket via GCP:
+  Host/IP:        tu dominio run.app (sin https://)
+  Puerto:         443
+  Tipo:           HTTP Proxy o SSL/PAY segun tu payload
+  Host Proxy:     fonts.googleapis.com   Puerto Proxy: 443
+  SNI:            fonts.googleapis.com
+  Payload:        GET /ssh HTTP/1.1[crlf]Host: tudominio.run.app[crlf]Connection: Upgrade[crlf]Upgrade: websocket[crlf][crlf]
+  (Si pusiste PATH_PREFIX, la ruta es /turbo123/ssh)
+
+VLESS/VMess via GCP:
+  Direccion: tu dominio run.app   Puerto: 443   TLS: activado
+  Transporte: WS   Host: tu dominio run.app   Path: /vless (o /vmess)
+  SNI: tu dominio run.app
+  El UUID y demas datos son los de tu inbound de siempre.
+
+OJO, HONESTO
+------------
+- El dominio run.app vive en Google: no se puede apuntar a tu OVH
+  como un DNS normal, solo funciona con este contenedor en medio.
+- Que el payload pase sin saldo depende de la red (Claro SV) y del
+  SNI/proxy que uses, igual que con cualquier gcp_host ajeno.
+  La prueba que vale es datos sostenidos varios minutos.
+- Cloud Run corta cada conexion a los 3600 segundos como maximo;
+  la app reconecta sola, es normal.

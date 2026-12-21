@@ -1,0 +1,8 @@
+# Cloud Build: construye la imagen desde el Dockerfile de la raiz.
+# Cloud Run (Conectar repositorio) lo usa automaticamente si lo eliges
+# como archivo de configuracion; si eliges "Dockerfile" tampoco estorba.
+steps:
+  - name: gcr.io/cloud-builders/docker
+    args: [build, -t, '$_IMAGE', .]
+images:
+  - '$_IMAGE'
