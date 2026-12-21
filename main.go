@@ -16,6 +16,9 @@
 package main
 
 import (
+	"bufio"
+	"crypto/sha1"
+	"encoding/base64"
 	"fmt"
 	"io"
 	"log"
@@ -99,21 +102,64 @@ func handler(w http.ResponseWriter, r *http.Request) {
 	}
 	defer backendConn.Close()
 
-	// Reenviar la petición original (método, ruta y cabeceras websocket).
-	// Solo se cambia el Host por el de tu servidor.
-	r2 := r.Clone(r.Context())
-	r2.Host = destino
-	r2.RequestURI = ""
-	// Quitar cabeceras que pone Google y que estorban al websocket.
-	for _, h := range []string{"X-Forwarded-For", "X-Forwarded-Proto", "X-Forwarded-Host", "Forwarded", "Via"} {
-		r2.Header.Del(h)
+	// Pedir el upgrade a tu servidor con una petición limpia.
+	// NO se copia la respuesta cruda del servidor al cliente: el
+	// ws_proxy de XRAYPRO responde 101 sin Sec-WebSocket-Accept y el
+	// frente de Cloud Run rechaza ese upgrade inválido con
+	// "HTTP/1.0 400 Bad Request". Aquí se consume la respuesta del
+	// servidor y se le contesta al cliente un 101 correcto.
+	wsKey := strings.TrimSpace(r.Header.Get("Sec-WebSocket-Key"))
+	if wsKey == "" {
+		wsKey = "dGhlIHNhbXBsZSBub25jZQ=="
 	}
-	if err := r2.Write(backendConn); err != nil {
+	ruta := r.URL.RequestURI()
+	if ruta == "" {
+		ruta = "/"
+	}
+	peticion := "GET " + ruta + " HTTP/1.1\r\n" +
+		"Host: " + destino + "\r\n" +
+		"Connection: Upgrade\r\n" +
+		"Upgrade: websocket\r\n" +
+		"Sec-WebSocket-Key: " + wsKey + "\r\n" +
+		"Sec-WebSocket-Version: 13\r\n" +
+		"\r\n"
+	backendConn.SetDeadline(time.Now().Add(15 * time.Second))
+	if _, err := io.WriteString(backendConn, peticion); err != nil {
+		log.Printf("error al enviar a %s: %v", destino, err)
 		http.Error(w, "Error al enviar al servidor", http.StatusBadGateway)
 		return
 	}
 
-	// Tomar el control de la conexión del cliente y copiar en ambos sentidos.
+	// Leer y consumir las cabeceras de respuesta del servidor.
+	// Lo que venga pegado tras las cabeceras (ej. el banner SSH)
+	// se guarda y se le pasa al cliente, no se pierde.
+	backendBuf := bufio.NewReader(backendConn)
+	estado, err := backendBuf.ReadString('\n')
+	if err != nil {
+		log.Printf("sin respuesta de %s: %v", destino, err)
+		http.Error(w, "Servidor no responde", http.StatusBadGateway)
+		return
+	}
+	estado = strings.TrimSpace(estado)
+	for {
+		linea, err := backendBuf.ReadString('\n')
+		if err != nil {
+			log.Printf("respuesta cortada de %s: %v", destino, err)
+			http.Error(w, "Servidor no responde", http.StatusBadGateway)
+			return
+		}
+		if linea == "\r\n" || linea == "\n" {
+			break
+		}
+	}
+	if !strings.Contains(estado, " 101 ") && !strings.Contains(estado, " 200 ") {
+		log.Printf("servidor %s rechazo el upgrade: %s", destino, estado)
+		http.Error(w, "El servidor rechazo la conexion", http.StatusBadGateway)
+		return
+	}
+	backendConn.SetDeadline(time.Time{})
+
+	// Tomar el control de la conexión del cliente.
 	hijacker, ok := w.(http.Hijacker)
 	if !ok {
 		http.Error(w, "Upgrade no soportado", http.StatusInternalServerError)
@@ -125,6 +171,20 @@ func handler(w http.ResponseWriter, r *http.Request) {
 	}
 	defer clientConn.Close()
 
+	// Responder 101 correcto, con el Sec-WebSocket-Accept calculado
+	// desde la llave que mandó el cliente.
+	suma := sha1.Sum([]byte(wsKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
+	accept := base64.StdEncoding.EncodeToString(suma[:])
+	respuesta := "HTTP/1.1 101 Switching Protocols\r\n" +
+		"Connection: Upgrade\r\n" +
+		"Upgrade: websocket\r\n" +
+		"Sec-WebSocket-Accept: " + accept + "\r\n" +
+		"\r\n"
+	if _, err := io.WriteString(clientConn, respuesta); err != nil {
+		return
+	}
+	log.Printf("websocket %s -> %s establecido (%s)", ruta, destino, estado)
+
 	// Lo que el cliente ya haya mandado en el búfer va primero.
 	if clientBuf.Reader.Buffered() > 0 {
 		if _, err := io.CopyN(backendConn, clientBuf, int64(clientBuf.Reader.Buffered())); err != nil {
@@ -134,7 +194,8 @@ func handler(w http.ResponseWriter, r *http.Request) {
 
 	done := make(chan struct{}, 2)
 	go func() { io.Copy(backendConn, clientConn); done <- struct{}{} }()
-	go func() { io.Copy(clientConn, backendConn); done <- struct{}{} }()
+	// backendBuf primero: trae los bytes pegados tras las cabeceras.
+	go func() { io.Copy(clientConn, backendBuf); done <- struct{}{} }()
 	<-done
 }
 
