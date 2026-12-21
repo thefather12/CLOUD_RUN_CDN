@@ -4,7 +4,10 @@
 // Variables de entorno:
 //
 //	TARGET_HOST    IP o dominio de tu servidor (obligatoria)
+//	DHOST          alias de TARGET_HOST (variable del paquete original)
 //	BACKEND_PORT   puerto websocket de tu servidor (defecto 8880)
+//	DPORT          alias de BACKEND_PORT (original: 22 = SSH directo,
+//	               puente crudo tras el upgrade; 8880 = WebSocket XRAYPRO)
 //	SSH_PORT       puerto para /ssh y cualquier otra ruta (defecto BACKEND_PORT)
 //	VLESS_PORT     puerto para /vless     (defecto BACKEND_PORT)
 //	VMESS_PORT     puerto para /vmess     (defecto BACKEND_PORT)
@@ -37,8 +40,12 @@ func env(key, def string) string {
 }
 
 var (
-	targetHost = env("TARGET_HOST", "")
-	backend    = env("BACKEND_PORT", "8880")
+	targetHost = env("TARGET_HOST", env("DHOST", ""))
+	backend    = env("BACKEND_PORT", env("DPORT", "8880"))
+	// DPORT=22 (ajuste original) = SSH directo: puente crudo, sin
+	// mandar upgrade HTTP al puerto SSH. Otro puerto = WebSocket.
+	rawBackend = env("RAW_BACKEND", "") == "1" ||
+		(os.Getenv("BACKEND_PORT") == "" && env("DPORT", "") == "22")
 	pathPrefix = strings.TrimSuffix(env("PATH_PREFIX", ""), "/")
 	routePorts = map[string]string{}
 )
@@ -101,6 +108,46 @@ func handler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer backendConn.Close()
+
+	if rawBackend {
+		// SSH directo (DPORT=22): contestar 101 al cliente y puentear
+		// crudo contra el SSH, como hacía el contenedor original.
+		wsKey := strings.TrimSpace(r.Header.Get("Sec-WebSocket-Key"))
+		if wsKey == "" {
+			wsKey = "dGhlIHNhbXBsZSBub25jZQ=="
+		}
+		hijacker, ok := w.(http.Hijacker)
+		if !ok {
+			http.Error(w, "Upgrade no soportado", http.StatusInternalServerError)
+			return
+		}
+		clientConn, clientBuf, err := hijacker.Hijack()
+		if err != nil {
+			return
+		}
+		defer clientConn.Close()
+		suma := sha1.Sum([]byte(wsKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
+		accept := base64.StdEncoding.EncodeToString(suma[:])
+		respuesta := "HTTP/1.1 101 Switching Protocols\r\n" +
+			"Connection: Upgrade\r\n" +
+			"Upgrade: websocket\r\n" +
+			"Sec-WebSocket-Accept: " + accept + "\r\n" +
+			"\r\n"
+		if _, err := io.WriteString(clientConn, respuesta); err != nil {
+			return
+		}
+		log.Printf("websocket %s -> %s establecido (SSH directo)", r.URL.Path, destino)
+		if clientBuf.Reader.Buffered() > 0 {
+			if _, err := io.CopyN(backendConn, clientBuf, int64(clientBuf.Reader.Buffered())); err != nil {
+				return
+			}
+		}
+		done := make(chan struct{}, 2)
+		go func() { io.Copy(backendConn, clientConn); done <- struct{}{} }()
+		go func() { io.Copy(clientConn, backendConn); done <- struct{}{} }()
+		<-done
+		return
+	}
 
 	// Pedir el upgrade a tu servidor con una petición limpia.
 	// NO se copia la respuesta cruda del servidor al cliente: el

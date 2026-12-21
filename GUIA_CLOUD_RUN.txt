@@ -42,13 +42,15 @@ DESPLEGAR EN CLOUD RUN (camino GitHub, el tuyo)
    raiz). Si te da a elegir archivo de configuracion, tambien sirve
    cloudbuild.yaml, viene incluido.
 6. Nombre del servicio: el que quieras (ese sera el inicio de tu
-   dominio, ej. turbo-gcp). Region: us-south1 (la que ya usas).
+   dominio, ej. turbo-gcp). Region: us-west1 (la que funciono en Claro SV con el script).
 7. Autenticacion: "Permitir invocaciones no autenticadas".
    (Sin esto la app no puede conectar. Tu servidor sigue pidiendo
    usuario y contrasena, asi que no queda abierto.)
 8. En "Variables de entorno" agrega:
-     TARGET_HOST   = la IP de tu servidor (OVH o CloudCone)
-     BACKEND_PORT  = 8880   (el puerto websocket de tu servidor)
+     DHOST         = la IP de tu servidor (OVH o CloudCone)
+     DPORT         = 8880   (el puerto websocket de tu servidor)
+     (Tambien acepta TARGET_HOST / BACKEND_PORT, es lo mismo.
+      DPORT=22 seria SSH directo sin WebSocket.)
    Opcionales, solo si cada protocolo va a un puerto distinto:
      SSH_PORT, VLESS_PORT, VMESS_PORT, TROJAN_PORT, SS_PORT
    Opcional recomendado:
@@ -58,7 +60,8 @@ DESPLEGAR EN CLOUD RUN (camino GitHub, el tuyo)
 9. Topes para cuidar tu tarjeta (en la misma pantalla):
      Instancias minimas: 0    (apagado cuando nadie lo usa)
      Instancias maximas: 1    (nunca escala y cobra de mas)
-     CPU: 1   Memoria: 512 MiB
+     CPU: 2   Memoria: 1 GiB   Concurrencia: 100
+     (los mismos ajustes que usa el script XRAYPRO)
      Tiempo de espera de la solicitud: 3600 segundos (el maximo,
        para que el websocket no se corte a los pocos minutos)
 10. Crear / Implementar. Cloud Build construye la imagen desde tu
@@ -84,7 +87,7 @@ COMO SE USA EN TU GEN / APP
 Servidor SSH websocket via GCP:
   Host/IP:        tu dominio run.app (sin https://)
   Puerto:         443
-  Tipo:           HTTP Proxy o SSL/PAY segun tu payload
+  Tipo:           SSL/PAY
   Host Proxy:     fonts.googleapis.com   Puerto Proxy: 443
   SNI:            fonts.googleapis.com
   Payload:        GET /ssh HTTP/1.1[crlf]Host: tudominio.run.app[crlf]Connection: Upgrade[crlf]Upgrade: websocket[crlf][crlf]
